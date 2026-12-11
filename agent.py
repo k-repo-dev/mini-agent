@@ -4,6 +4,8 @@ from pathlib import Path
 
 import anthropic
 
+import mcp_bridge
+
 MODEL = "claude-sonnet-5-5"
 MAX_STEPS = 10
 MAX_OUTPUT = 20_000  # chars of tool output sent back to the model
@@ -48,41 +50,56 @@ def log(msg):  # progress goes to stderr so stdout carries only the answer; retu
     return msg
 
 
-def execute_tool(name, args):  # -> tool_result fields: content, is_error
+def register_mcp_tools(server, session, routes):  # -> Anthropic schemas; fills routes in place
+    schemas = []
+    for t in session.list_tools():
+        name = f"mcp__{server}__{t.name}"
+        if name in HANDLERS or name in routes:  # never overwrite a built-in or earlier route
+            log(f"  !! skipped MCP tool {name}: name already registered")
+            continue
+        routes[name] = (session, t.name)
+        schemas.append({"name": name, "description": f"[{server}] {t.description or ''}",
+                        "input_schema": t.input_schema})
+    return schemas
+
+
+def execute_tool(name, args, routes=None):  # HANDLERS first, then MCP routes
     shown = ", ".join(f"{k}={str(v)[:60]!r}" for k, v in args.items())  # clip file contents
     log(f"  -> {name}({shown})")
-    if name not in HANDLERS:
+    session, original = (routes or {}).get(name, (None, None))
+    if name not in HANDLERS and session is None:
         err = f"Unknown tool: {name}"
     else:
         try:
-            return {"content": HANDLERS[name](**args)[:MAX_OUTPUT], "is_error": False}
-        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as e:
+            out = HANDLERS[name](**args) if name in HANDLERS else session.call_tool(original, args)
+            return {"content": out[:MAX_OUTPUT], "is_error": False}
+        except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as e:
             err = f"{type(e).__name__}: {e}"
     log(f"  !! {err}")
     return {"content": err, "is_error": True}
 
 
-def stream_turn(client, messages):  # print text live to stdout, return the final Message
+def stream_turn(client, messages, tools):  # print text live to stdout, return final Message
     with client.messages.stream(model=MODEL, max_tokens=16000, system=SYSTEM,
-                                tools=TOOLS, messages=messages) as stream:
+                                tools=tools, messages=messages) as stream:
         for chunk in stream.text_stream:
             print(chunk, end="", flush=True)
         return stream.get_final_message()
 
 
-def run_agent(prompt, client=None, max_steps=MAX_STEPS):
+def run_agent(prompt, client=None, max_steps=MAX_STEPS, tools=TOOLS, routes=None):
     client = client or anthropic.Anthropic()
     messages = [{"role": "user", "content": prompt}]
     for step in range(1, max_steps + 1):
         log(f"[step {step}/{max_steps}]")
-        resp = stream_turn(client, messages)
+        resp = stream_turn(client, messages, tools)
         messages.append({"role": "assistant", "content": resp.content})
         text = "".join(b.text for b in resp.content if b.type == "text")
         if text:
             print(flush=True)  # end the streamed line on stdout
         if resp.stop_reason != "tool_use":
             return text or log(f"[{resp.stop_reason}]")
-        results = [{"type": "tool_result", "tool_use_id": b.id, **execute_tool(b.name, b.input)}
+        results = [{"type": "tool_result", "tool_use_id": b.id, **execute_tool(b.name, b.input, routes)}
                    for b in resp.content if b.type == "tool_use"]
         messages.append({"role": "user", "content": results})
     return log(f"Stopped: reached MAX_STEPS ({max_steps}).")
@@ -91,7 +108,11 @@ def run_agent(prompt, client=None, max_steps=MAX_STEPS):
 def main():
     if len(sys.argv) < 2:
         sys.exit('usage: python3 agent.py "<prompt>"')
-    run_agent(" ".join(sys.argv[1:]))  # the answer has already streamed to stdout
+    with mcp_bridge.connect_from_env() as servers:  # closes MCP sessions however we exit
+        routes, tools = {}, list(TOOLS)
+        for server, session in servers.items():
+            tools += register_mcp_tools(server, session, routes)
+        run_agent(" ".join(sys.argv[1:]), tools=tools, routes=routes)  # answer streams to stdout
 
 
 if __name__ == "__main__":

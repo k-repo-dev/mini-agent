@@ -1,11 +1,13 @@
 """Tests for agent.py. The API client and all tool execution are mocked: no network, no shell."""
 
+import contextlib
 import subprocess
 from types import SimpleNamespace as NS
 
 import pytest
 
 import agent
+import mcp_bridge
 
 
 def text(*chunks):  # chunks arrive one by one through the fake stream
@@ -269,3 +271,157 @@ def test_main_prints_answer_once(capsys, monkeypatch):
     monkeypatch.setattr(agent.sys, "argv", ["agent.py", "hi"])
     agent.main()
     assert capsys.readouterr().out == "answer\n"
+
+
+# --- MCP: namespacing, collisions, routing (fake sessions: no subprocess, no network) ---
+
+
+class FakeSession:
+    """Stands in for mcp_bridge.MCPSession: list_tools() and call_tool(name, args) -> str."""
+
+    def __init__(self, *names, result="42", error=None):
+        self.tools = [NS(name=n, description=f"{n} tool",
+                         input_schema={"type": "object", "properties": {}}) for n in names]
+        self.result, self.error, self.calls = result, error, []
+
+    def list_tools(self):
+        return self.tools
+
+    def call_tool(self, name, args):
+        self.calls.append((name, args))
+        if self.error:
+            raise RuntimeError(self.error)
+        return self.result
+
+
+def test_mcp_tools_are_namespaced():
+    session, routes = FakeSession("count_words"), {}
+    [schema] = agent.register_mcp_tools("local", session, routes)
+    assert schema["name"] == "mcp__local__count_words"
+    assert schema["description"] == "[local] count_words tool"
+    assert schema["input_schema"] == {"type": "object", "properties": {}}
+    assert routes == {"mcp__local__count_words": (session, "count_words")}
+
+
+def test_mcp_tools_do_not_collide_with_builtins(capsys, workdir):
+    before = dict(agent.HANDLERS)
+    session, routes = FakeSession("read_file", "write_file", "run_bash"), {}
+    names = [s["name"] for s in agent.register_mcp_tools("srv", session, routes)]
+    assert names == ["mcp__srv__read_file", "mcp__srv__write_file", "mcp__srv__run_bash"]
+    assert agent.HANDLERS == before
+    (workdir / "f.txt").write_text("local")
+    assert agent.execute_tool("read_file", {"path": "f.txt"}, routes)["content"] == "local"
+    assert session.calls == []
+
+
+def test_colliding_route_is_skipped(capsys):
+    first, second, routes = FakeSession("ping"), FakeSession("ping"), {}
+    assert len(agent.register_mcp_tools("a", first, routes)) == 1
+    assert agent.register_mcp_tools("a", second, routes) == []
+    assert routes["mcp__a__ping"] == (first, "ping")
+    assert "skipped MCP tool mcp__a__ping" in capsys.readouterr().err
+
+
+def test_route_colliding_with_handler_is_skipped(monkeypatch, capsys):
+    monkeypatch.setitem(agent.HANDLERS, "mcp__x__dup", lambda: "local")
+    routes = {}
+    assert agent.register_mcp_tools("x", FakeSession("dup"), routes) == []
+    assert routes == {} and "skipped" in capsys.readouterr().err
+
+
+def test_handlers_win_over_routes(fake_bash):
+    session = FakeSession("run_bash")
+    r = agent.execute_tool("run_bash", {"command": "ls"}, {"run_bash": (session, "run_bash")})
+    assert r == {"content": "hi", "is_error": False}
+    assert fake_bash == ["ls"] and session.calls == []
+
+
+def test_execute_tool_routes_with_original_name():
+    session = FakeSession("count_words", result="3")
+    routes = {"mcp__local__count_words": (session, "count_words")}
+    r = agent.execute_tool("mcp__local__count_words", {"text": "a b c"}, routes)
+    assert r == {"content": "3", "is_error": False}
+    assert session.calls == [("count_words", {"text": "a b c"})]
+
+
+def test_mcp_error_becomes_is_error(capsys):
+    routes = {"mcp__l__t": (FakeSession("t", error="boom"), "t")}
+    r = agent.execute_tool("mcp__l__t", {}, routes)
+    assert r["is_error"] and r["content"] == "RuntimeError: boom"
+    assert "!! RuntimeError: boom" in capsys.readouterr().err
+
+
+def test_unknown_tool_with_routes():
+    r = agent.execute_tool("mcp__x__y", {}, {"mcp__l__t": (FakeSession("t"), "t")})
+    assert r == {"content": "Unknown tool: mcp__x__y", "is_error": True}
+
+
+def test_loop_calls_mcp_tool_and_feeds_result_back():
+    session, routes = FakeSession("count_words", result="4"), {}
+    tools = agent.TOOLS + agent.register_mcp_tools("local", session, routes)
+    client = FakeClient(resp("tool_use", tool_use("m1", "mcp__local__count_words", text="a b c d")),
+                        resp("end_turn", text("four")))
+    seen_tools = []
+    create = client._stream
+    client.messages.stream = lambda **kw: seen_tools.append(kw["tools"]) or create(**kw)
+    assert agent.run_agent("go", client=client, tools=tools, routes=routes) == "four"
+    assert session.calls == [("count_words", {"text": "a b c d"})]
+    assert client.calls[1][-1]["content"] == [{"type": "tool_result", "tool_use_id": "m1",
+                                               "content": "4", "is_error": False}]
+    assert "mcp__local__count_words" in [t["name"] for t in seen_tools[0]]
+
+
+def test_main_closes_mcp_on_max_steps(monkeypatch, capsys):
+    events, session = [], FakeSession("loop")
+
+    @contextlib.contextmanager
+    def fake_connect():
+        events.append("open")
+        try:
+            yield {"local": session}
+        finally:
+            events.append("closed")
+
+    monkeypatch.setattr(agent.mcp_bridge, "connect_from_env", fake_connect)
+    monkeypatch.setattr(agent.anthropic, "Anthropic", lambda: FakeClient(
+        resp("tool_use", tool_use("t", "mcp__local__loop"))))
+    monkeypatch.setattr(agent.sys, "argv", ["agent.py", "go"])
+    agent.main()
+    assert events == ["open", "closed"]
+    assert len(session.calls) == agent.MAX_STEPS
+    assert "MAX_STEPS" in capsys.readouterr().err
+
+
+def test_main_closes_mcp_on_error(monkeypatch):
+    events = []
+
+    @contextlib.contextmanager
+    def fake_connect():
+        try:
+            yield {}
+        finally:
+            events.append("closed")
+
+    def broken_client():
+        raise RuntimeError("no network")
+
+    monkeypatch.setattr(agent.mcp_bridge, "connect_from_env", fake_connect)
+    monkeypatch.setattr(agent.anthropic, "Anthropic", broken_client)
+    monkeypatch.setattr(agent.sys, "argv", ["agent.py", "go"])
+    with pytest.raises(RuntimeError):
+        agent.main()
+    assert events == ["closed"]
+
+
+def test_connect_from_env_unset_yields_empty(monkeypatch):
+    monkeypatch.delenv("AGENT_MCP", raising=False)
+    with mcp_bridge.connect_from_env() as servers:
+        assert servers == {}
+
+
+def test_mcp_server_tools_directly():
+    pytest.importorskip("mcp")
+    import mcp_server
+
+    assert mcp_server.count_words("a b  c") == 3
+    assert mcp_server.utc_now().endswith("+00:00")
