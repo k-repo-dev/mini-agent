@@ -73,8 +73,8 @@ def test_max_steps_guard(fake_bash):
 
 
 def test_unknown_tool_is_error():
-    out, err = agent.execute_tool("rm_rf", {})
-    assert err and "Unknown tool" in out
+    r = agent.execute_tool("rm_rf", {})
+    assert r["is_error"] and "Unknown tool" in r["content"]
 
 
 def test_handler_exception_is_error(monkeypatch):
@@ -82,8 +82,8 @@ def test_handler_exception_is_error(monkeypatch):
         raise FileNotFoundError(path)
 
     monkeypatch.setitem(agent.HANDLERS, "read_file", boom)
-    out, err = agent.execute_tool("read_file", {"path": "nope"})
-    assert err and "FileNotFoundError" in out
+    r = agent.execute_tool("read_file", {"path": "nope"})
+    assert r["is_error"] and "FileNotFoundError" in r["content"]
 
 
 def test_empty_text_reports_stop_reason():
@@ -112,3 +112,79 @@ def test_main_without_args_exits(monkeypatch):
     monkeypatch.setattr(agent.sys, "argv", ["agent.py"])
     with pytest.raises(SystemExit):
         agent.main()
+
+
+# --- write_file: real writes, but only inside pytest's tmp_path (cwd is tmp_path/work) ---
+
+
+@pytest.fixture
+def workdir(tmp_path, monkeypatch):
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    return work
+
+
+def test_write_file_creates_parent_dirs(workdir):
+    assert agent.write_file("a/b/c.txt", "hello") == "Wrote 5 chars to a/b/c.txt"
+    assert (workdir / "a/b/c.txt").read_text() == "hello"
+
+
+def test_write_file_overwrites_existing(workdir):
+    agent.write_file("f.txt", "old")
+    agent.write_file("f.txt", "new")
+    assert (workdir / "f.txt").read_text() == "new"
+
+
+def test_write_file_rejects_parent_traversal(workdir):
+    with pytest.raises(PermissionError):
+        agent.write_file("../evil.txt", "x")
+    assert not (workdir.parent / "evil.txt").exists()
+
+
+def test_write_file_rejects_absolute_outside(workdir, tmp_path):
+    target = tmp_path / "outside" / "x.txt"
+    with pytest.raises(PermissionError):
+        agent.write_file(str(target), "x")
+    assert not target.parent.exists()
+
+
+def test_write_file_rejects_symlink_escape(workdir, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (workdir / "link").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks not supported")
+    with pytest.raises(PermissionError):
+        agent.write_file("link/x.txt", "x")
+    assert not (outside / "x.txt").exists()
+
+
+def test_execute_tool_write_outside_is_error(workdir):
+    r = agent.execute_tool("write_file", {"path": "../x.txt", "content": "x"})
+    assert r["is_error"] and r["content"].startswith("PermissionError")
+
+
+def test_execute_tool_missing_arg_is_error(workdir):
+    r = agent.execute_tool("write_file", {"path": "x.txt"})
+    assert r["is_error"] and r["content"].startswith("TypeError")
+
+
+def test_loop_dispatches_write_file(monkeypatch):
+    calls = []
+    monkeypatch.setitem(agent.HANDLERS, "write_file",
+                        lambda path, content: calls.append((path, content)) or "wrote")
+    client = FakeClient(resp("tool_use", tool_use("w1", "write_file", path="n.txt", content="hi")),
+                        resp("end_turn", text("ok")))
+    assert agent.run_agent("go", client=client) == "ok"
+    assert calls == [("n.txt", "hi")]
+    assert client.calls[1][-1]["content"] == [{"type": "tool_result", "tool_use_id": "w1",
+                                               "content": "wrote", "is_error": False}]
+
+
+def test_write_file_tool_schema():
+    tool = next(t for t in agent.TOOLS if t["name"] == "write_file")
+    schema = tool["input_schema"]
+    assert schema["required"] == ["path", "content"]
+    assert schema["additionalProperties"] is False and tool["strict"] is True
