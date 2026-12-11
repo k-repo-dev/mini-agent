@@ -43,34 +43,55 @@ def run_bash(command):
 HANDLERS = {"read_file": read_file, "write_file": write_file, "run_bash": run_bash}
 
 
+def log(msg):  # progress goes to stderr so stdout carries only the answer; returns msg
+    print(msg, file=sys.stderr, flush=True)
+    return msg
+
+
 def execute_tool(name, args):  # -> tool_result fields: content, is_error
+    shown = ", ".join(f"{k}={str(v)[:60]!r}" for k, v in args.items())  # clip file contents
+    log(f"  -> {name}({shown})")
     if name not in HANDLERS:
-        return {"content": f"Unknown tool: {name}", "is_error": True}
-    try:
-        return {"content": HANDLERS[name](**args)[:MAX_OUTPUT], "is_error": False}
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError) as e:
-        return {"content": f"{type(e).__name__}: {e}", "is_error": True}
+        err = f"Unknown tool: {name}"
+    else:
+        try:
+            return {"content": HANDLERS[name](**args)[:MAX_OUTPUT], "is_error": False}
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as e:
+            err = f"{type(e).__name__}: {e}"
+    log(f"  !! {err}")
+    return {"content": err, "is_error": True}
+
+
+def stream_turn(client, messages):  # print text live to stdout, return the final Message
+    with client.messages.stream(model=MODEL, max_tokens=16000, system=SYSTEM,
+                                tools=TOOLS, messages=messages) as stream:
+        for chunk in stream.text_stream:
+            print(chunk, end="", flush=True)
+        return stream.get_final_message()
 
 
 def run_agent(prompt, client=None, max_steps=MAX_STEPS):
     client = client or anthropic.Anthropic()
     messages = [{"role": "user", "content": prompt}]
-    for _ in range(max_steps):
-        resp = client.messages.create(model=MODEL, max_tokens=16000, system=SYSTEM,
-                                      tools=TOOLS, messages=messages)
+    for step in range(1, max_steps + 1):
+        log(f"[step {step}/{max_steps}]")
+        resp = stream_turn(client, messages)
         messages.append({"role": "assistant", "content": resp.content})
+        text = "".join(b.text for b in resp.content if b.type == "text")
+        if text:
+            print(flush=True)  # end the streamed line on stdout
         if resp.stop_reason != "tool_use":
-            return "".join(b.text for b in resp.content if b.type == "text") or f"[{resp.stop_reason}]"
+            return text or log(f"[{resp.stop_reason}]")
         results = [{"type": "tool_result", "tool_use_id": b.id, **execute_tool(b.name, b.input)}
                    for b in resp.content if b.type == "tool_use"]
         messages.append({"role": "user", "content": results})
-    return f"Stopped: reached MAX_STEPS ({max_steps})."
+    return log(f"Stopped: reached MAX_STEPS ({max_steps}).")
 
 
 def main():
     if len(sys.argv) < 2:
         sys.exit('usage: python3 agent.py "<prompt>"')
-    print(run_agent(" ".join(sys.argv[1:])))
+    run_agent(" ".join(sys.argv[1:]))  # the answer has already streamed to stdout
 
 
 if __name__ == "__main__":

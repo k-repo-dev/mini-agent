@@ -8,8 +8,8 @@ import pytest
 import agent
 
 
-def text(t):
-    return NS(type="text", text=t)
+def text(*chunks):  # chunks arrive one by one through the fake stream
+    return NS(type="text", text="".join(chunks), chunks=chunks)
 
 
 def tool_use(id_, name, **inp):
@@ -20,16 +20,39 @@ def resp(stop_reason, *blocks):
     return NS(stop_reason=stop_reason, content=list(blocks))
 
 
+class FakeStream:
+    """Mimics the SDK's MessageStream context manager for one scripted response."""
+
+    def __init__(self, message):
+        self.message = message
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    @property
+    def text_stream(self):
+        for b in self.message.content:
+            if b.type == "text":
+                yield from b.chunks
+
+    def get_final_message(self):
+        return self.message
+
+
 class FakeClient:
-    """Returns scripted responses (the last one repeats) and records every request."""
+    """Streams scripted responses (the last one repeats) and records every request."""
 
     def __init__(self, *responses):
         self.responses, self.calls = list(responses), []
-        self.messages = NS(create=self._create)
+        self.messages = NS(stream=self._stream)
 
-    def _create(self, **kwargs):
+    def _stream(self, **kwargs):
         self.calls.append([*kwargs["messages"]])
-        return self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        r = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        return FakeStream(r)
 
 
 @pytest.fixture
@@ -188,3 +211,61 @@ def test_write_file_tool_schema():
     schema = tool["input_schema"]
     assert schema["required"] == ["path", "content"]
     assert schema["additionalProperties"] is False and tool["strict"] is True
+
+
+# --- streaming to stdout and progress logs to stderr ---
+
+
+def test_text_streams_to_stdout_only(capsys):
+    assert agent.run_agent("x", client=FakeClient(resp("end_turn", text("hel", "lo")))) == "hello"
+    out, err = capsys.readouterr()
+    assert out == "hello\n"
+    assert "[step" in err and "[step" not in out
+
+
+def test_step_logs_go_to_stderr(capsys, fake_bash):
+    client = FakeClient(resp("tool_use", tool_use("t1", "run_bash", command="ls")),
+                        resp("end_turn", text("ok")))
+    agent.run_agent("go", client=client)
+    err = capsys.readouterr().err
+    assert "[step 1/10]" in err and "[step 2/10]" in err
+
+
+def test_tool_call_logged_to_stderr(capsys, fake_bash):
+    client = FakeClient(resp("tool_use", text("checking"),
+                             tool_use("t1", "run_bash", command="echo hi")),
+                        resp("end_turn", text("done")))
+    assert agent.run_agent("go", client=client) == "done"
+    out, err = capsys.readouterr()
+    assert "-> run_bash(command='echo hi')" in err
+    assert out == "checking\ndone\n"
+
+
+def test_long_tool_args_are_clipped_in_log(capsys, monkeypatch):
+    monkeypatch.setitem(agent.HANDLERS, "write_file", lambda path, content: "ok")
+    agent.execute_tool("write_file", {"path": "big.txt", "content": "x" * 500})
+    line = capsys.readouterr().err.strip()
+    assert "write_file" in line and len(line) < 150
+
+
+def test_tool_error_logged_to_stderr(capsys):
+    r = agent.execute_tool("rm_rf", {})
+    out, err = capsys.readouterr()
+    assert r["content"] == "Unknown tool: rm_rf"
+    assert "!! Unknown tool: rm_rf" in err and out == ""
+
+
+def test_max_steps_message_goes_to_stderr(capsys, fake_bash):
+    client = FakeClient(resp("tool_use", tool_use("t", "run_bash", command="loop")))
+    result = agent.run_agent("go", client=client)
+    out, err = capsys.readouterr()
+    assert result == "Stopped: reached MAX_STEPS (10)."
+    assert result in err and result not in out
+
+
+def test_main_prints_answer_once(capsys, monkeypatch):
+    monkeypatch.setattr(agent.anthropic, "Anthropic",
+                        lambda: FakeClient(resp("end_turn", text("ans", "wer"))))
+    monkeypatch.setattr(agent.sys, "argv", ["agent.py", "hi"])
+    agent.main()
+    assert capsys.readouterr().out == "answer\n"
